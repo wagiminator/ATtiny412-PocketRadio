@@ -27,30 +27,119 @@ The ME6209A33 is a 3.3V positive voltage output, three–pin regulator, that pro
 ![pic6.jpg](https://raw.githubusercontent.com/wagiminator/ATtiny412-PocketRadio/main/documentation/PocketRadio_pic6.jpg)
 
 # Software
-## Controlling the RDA5807
-The FM tuner IC RDA5807MP is controlled via I²C by the ATtiny. It has six writable 16-bit registers (addresses 0x02 - 0x07) and six readable 16-bit registers (addresses 0x0A - 0x0F). The RDA5807 has two methods of write access, a sequential one in which the registers are always written starting from address 0x02 and an indexed method in which the register address is transferred first and then the content. Both methods are determined by different I²C addresses. To transfer the 16-bit register content, the high byte is sent first. The RDA5807 is controlled by setting or clearing certain bits in the respective registers. The details of the meanings of the individual registers can be found in the data sheet. The current register contents are saved in the RDA_regs arrays. The RDA implementation is based on the work of [Maarten Janssen](https://hackaday.io/project/9009-arduino-radio-with-rds).
+## Firmware Features
+- Seek up (short press on CH+) and seek down (long press on CH+) with wrap-around at the band limits.
+- Volume 0 - 15 with auto-repeat when the button is held, volume 0 mutes the output.
+- The tuner works in mono mode, as the radio has only one speaker. This also reduces the noise of weak stations.
+- New user interface on the 128x64 OLED, similar to the [CH32V003 FM Radio Receiver](https://github.com/wagiminator/CH32V003-FM-Receiver):
+  - RDS station name in a smoothed 10x16 font in the yellow area at the top, "FM Radio" if no name is received
+  - frequency in large 13x32 7-segment digits, updated live during seeking
+  - seek indicator ("Seek >>" / "<< Seek") instead of the station name while seeking
+  - antenna symbol with signal strength bar, "MHz", volume bar and battery symbol
+- Frequency and volume are saved to the EEPROM three seconds after the last change (only if they have changed) and restored at the next power-on.
+- Battery monitoring: warning symbol when the battery is getting weak. If the battery is empty, the display and the tuner are switched off.
+- Low power consumption of the microcontroller: it runs at 2MHz and spends most of the time in power-down sleep mode.
 
-## Compiling and Uploading the Firmware
-- Connect your [UPDI programmer](https://github.com/wagiminator/AVR-Programmer) to your PC and to the UPDI header on the board. Set your programmer to work at 3.3V!
-- Use one of the following methods to compile and upload the firmware:
+![PocketRadio_screens.png](https://raw.githubusercontent.com/wagiminator/ATtiny412-PocketRadio/main/documentation/PocketRadio_screens.png)
 
-### If using the Arduino IDE
-- Open your Arduino IDE.
-- Make sure you have installed [megaTinyCore](https://github.com/SpenceKonde/megaTinyCore).
+## Structure
+The firmware is located in the folder [software/pocketradio](https://github.com/wagiminator/ATtiny412-PocketRadio/tree/main/software/pocketradio). It is based on the [MCU Templates](https://github.com/wagiminator/MCU-Templates) for the tinyAVR 0/1-series.
+
+|File|Content|
+|:-|:-|
+|config.h|User configuration (pins, defaults, display, buttons, battery thresholds)|
+|makefile|Makefile for compiling, uploading and setting fuses (AVR-GCC, tinyupdi)|
+|platformio.ini|PlatformIO project configuration|
+|pocketradio.ino|Wrapper file for the Arduino IDE (contains no code)|
+|src/main.c|Main program: user interface, buttons, battery, settings, sleep|
+|src/system.h|System functions (clock, RTC/PIT, sleep, EEPROM, ...) from the MCU Templates|
+|src/gpio.h|GPIO and ADC functions from the MCU Templates|
+|src/i2c.c/.h|Hardware I2C (TWI) master functions|
+|src/ssd1306_txt.c/.h|SSD1306 OLED text and bitmap functions without screen buffer|
+|src/rda5807.c/.h|RDA5807 FM tuner functions with RDS station name (v1.2 adds seek down and mute)|
+|avr/|Device support files for ATtiny402/412 (for older AVR-GCC versions)|
+|bin/|Pre-compiled firmware (pocketradio.hex and pocketradio.bin)|
+
+## How the Firmware Works
+**The tuner.** The FM tuner IC RDA5807MP is controlled via I²C by the ATtiny. It has six writable 16-bit registers (addresses 0x02 - 0x07) and six readable 16-bit registers (addresses 0x0A - 0x0F). The RDA5807 has two methods of write access, a sequential one in which the registers are always written starting from address 0x02 and an indexed method in which the register address is transferred first and then the content. Both methods are determined by different I²C addresses. To transfer the 16-bit register content, the high byte is sent first. The RDA5807 is controlled by setting or clearing certain bits in the respective registers. The details of the meanings of the individual registers can be found in the data sheet. The current register contents are saved in the RDA_regs arrays. The RDA implementation is based on the work of [Maarten Janssen](https://hackaday.io/project/9009-arduino-radio-with-rds). Seeking is done by the tuner itself: the firmware only sets the seek bit and the direction and then reads the current channel and the seek complete flag (STC). The RDS station name (group 0A, block D) is assembled two characters at a time; a character is only taken over when it has been received twice in a row. The mono bit is set during initialization, since the board mixes both audio channels for its single speaker anyway.
+
+**Sleep and time base.** The ATtiny runs at 2MHz (16MHz oscillator with prescaler 8) and spends most of its time in power-down sleep mode. The periodic interrupt timer (PIT) of the RTC, clocked by the internal 32kHz ultra low-power oscillator (1024Hz output), wakes it up every 32 cycles, i.e. every 31.25ms. The interrupt service routine is only a few instructions long, it just clears the interrupt flag. After waking up, the main loop reads the tuner status and the RDS data, checks the buttons, updates the display if something has changed and goes back to sleep. All times (long press, auto-repeat, saving delay, battery check) are counted in these 31.25ms ticks. Sampling the buttons only every 31.25ms also debounces them. During normal reception the microcontroller is awake about 5% of the time (measured in a simulation of the firmware). A higher clock frequency would shorten the awake time, but increase the current while awake by about the same factor; most of the awake time is spent on I²C transfers.
+
+**The display.** The ATtiny402/412 only has 256 bytes of RAM, which is not enough for a screen buffer of the 128x64 OLED (1024 bytes). Therefore the [ssd1306_txt](https://github.com/wagiminator/MCU-Templates/tree/main/Libraries/gcc) library writes text and bitmaps directly into the display RAM at page-aligned positions (8-pixel lines). The screen is divided into page-aligned areas: station name and battery symbol on pages 0-1 (the yellow area of two-color OLEDs), frequency, signal strength and "MHz" on pages 2-5 and the volume bar on page 7. The main loop remembers what is shown and only redraws an element when its content has changed, so there is no flickering and little I²C traffic. The signal strength is updated at most every 250ms. The 13x32 7-segment digits have the same shape as the segment font of the OLED library, but they are assembled at runtime from a segment table (which segments of a digit are on) and a few column patterns, which needs about 300 bytes less flash than the font. The station name uses the smoothed double-size font of the library (David Johnson-Davies' Smooth Big Text algorithm). The bar graphs are generated column by column. The I²C bus runs with the hardware TWI at about 160kHz at 2MHz system clock.
+
+**Buttons.** CH+ starts a seek up when it is released before 600ms, or a seek down when it is held for 600ms. VOL+ and VOL- change the volume immediately; when held, the volume changes every 125ms after about 0.4s. Volume 0 mutes the output via the DMUTE bit of the tuner.
+
+**Settings.** Channel (10 bits) and volume (4 bits) are stored together in one word in the EEPROM. Since the EEPROM of the tinyAVR is mapped into the data space, it is read directly. It is written via the page buffer and the NVM controller command "erase and write page", but only three seconds after the last change and only if the values differ from the stored ones. An erased EEPROM (0xFFFF) is recognized as invalid, then the defaults from config.h are used. The EEPROM data of firmware v1.0 is not taken over.
+
+**Battery.** The ADC measures the internal 1.5V reference against the supply voltage once per second. Since the ATtiny is supplied by the 3.3V regulator, the measured voltage only drops when the battery voltage comes close to the regulator output (dropout). Below 3.2V the battery symbol turns into a warning symbol (with 50mV hysteresis). If the supply voltage stays below 3.0V for about three seconds, the battery is empty: the firmware switches off the display, puts the tuner into power-down mode and sends the microcontroller into permanent sleep. The radio then has to be switched off and the battery recharged. Apart from this case, the display always stays on.
+
+**Flash memory.** The firmware uses 4007 of the 4096 bytes of flash. To make it fit, the digits are generated instead of stored, the EEPROM is accessed directly instead of via the avr-libc functions and the screen layout is kept page-aligned.
+
+## Configuration
+The settings can be changed in [config.h](https://github.com/wagiminator/ATtiny412-PocketRadio/blob/main/software/pocketradio/config.h). The system clock is set with `F_CPU` in the makefile (or with the clock setting in the Arduino IDE/PlatformIO).
+
+|Setting|Default|Description|
+|:-|:-|:-|
+|PIN_VOL_UP|PA3|VOL+ button (active low)|
+|PIN_CH_UP|PA6|CH+ button (active low)|
+|PIN_VOL_DOWN|PA7|VOL- button (active low)|
+|DEFAULT_FREQ|1026|Start frequency in 100kHz (102.6MHz) if the EEPROM holds no settings|
+|RDA_INIT_VOL|5|Start volume (0..15) if the EEPROM holds no settings|
+|OLED_BRIGHTNESS|96|OLED contrast (0..255)|
+|UI_NAME|"FM Radio"|Text shown when no RDS name is received (exactly 8 characters)|
+|KEY_LONG|600|CH+ held this long (ms) starts a seek down|
+|KEY_DELAY|400|VOL+/- held this long (ms) starts the auto-repeat|
+|KEY_REPEAT|150|Auto-repeat interval (ms), resolution 31.25ms|
+|BAT_WEAK_MV|3200|Supply voltage (mV) below which the battery warning is shown|
+|BAT_EMPTY_MV|3000|Supply voltage (mV) below which display and tuner are switched off|
+|SAVE_DELAY|3000|Delay (ms) after the last change before the settings are saved|
+
+## Installing the Firmware
+### Pre-compiled Firmware and Fuses
+The folder *software/pocketradio/bin* contains the pre-compiled firmware. The same file works for the ATtiny412 and the ATtiny402.
+
+|File|Description|
+|:-|:-|
+|[pocketradio.hex](https://github.com/wagiminator/ATtiny412-PocketRadio/raw/main/software/pocketradio/bin/pocketradio.hex)|Firmware as Intel HEX file|
+|[pocketradio.bin](https://github.com/wagiminator/ATtiny412-PocketRadio/raw/main/software/pocketradio/bin/pocketradio.bin)|Firmware as binary file|
+
+The firmware expects the 16MHz internal oscillator (fuse 2, OSCCFG = 0x01), the system clock of 2MHz is set by the firmware via the prescaler. This is the same fuse setting as for firmware v1.0, so an update does not require new fuses. All fuses: 0:0x00 1:0x00 2:0x01 4:0x00 5:0xC5 6:0x04 7:0x00 8:0x00. Fuse 5 (SYSCFG0 = 0xC5) keeps the UPDI pin enabled and preserves the EEPROM during chip erase. The brown-out detector is disabled (fuse 1), the battery is monitored by the firmware.
+
+Connect the programmer to the UPDI header of the board and set it to 3.3V! The radio should be switched off (or the battery disconnected) and the programmer supplies the board. Suitable programmers are the [SerialUPDI Programmer](https://github.com/wagiminator/AVR-Programmer/tree/master/SerialUPDI_Programmer) or any USB-to-serial converter with a 1k resistor between TXD and RXD (RXD to UPDI), see [AVR-Programmer](https://github.com/wagiminator/AVR-Programmer).
+
+### Web App
+Use the [AVR Serial UPDI Programmer web app](https://wagiminator.github.io/apps/serialupdi/) in Chrome, Edge or Opera on a desktop computer to upload *pocketradio.hex* or *pocketradio.bin*. The web app can also set the clock (oscillator fuse, 16MHz) and the fuses.
+
+### tinyupdi
+Install the platform-independent command-line tool [tinyupdi](https://pypi.org/project/tinyupdi/) from the [MCU-Flash-Tools](https://github.com/wagiminator/MCU-Flash-Tools) with `pip install tinyupdi`. The `-t` option sets the oscillator fuse for the given clock frequency:
+```
+tinyupdi -d attiny412 -t 2000000 -f bin/pocketradio.bin
+```
+
+### avrdude
+```
+avrdude -c serialupdi -p t412 -P /dev/ttyUSB0 -U fuse2:w:0x01:m -U fuse5:w:0xC5:m -U flash:w:bin/pocketradio.hex:i
+```
+
+### Makefile (Linux/Mac)
+Install the toolchain (GCC compiler, Python3 and tinyupdi):
+```
+sudo apt install build-essential gcc-avr avr-libc
+sudo apt install python3 python3-pip
+pip install tinyupdi
+```
+Open a terminal in the folder *software/pocketradio* and run `make flash` to compile and upload the firmware (and set the oscillator fuse). `make fuses` writes all fuses. For the ATtiny402 use `make flash DEVICE=attiny402`.
+
+### Arduino IDE
+- Install [megaTinyCore](https://github.com/SpenceKonde/megaTinyCore).
+- Open *software/pocketradio/pocketradio.ino*.
 - Go to **Tools -> Board -> megaTinyCore** and select **ATtiny412/402/212/202**.
-- Go to **Tools** and choose the following board options:
-  - **Chip:**           ATtiny402 or 412
-  - **Clock:**          1 MHz internal
-  - Leave the rest at the default settings.
-- Go to **Tools -> Programmer** and select your UPDI programmer.
-- Go to **Tools -> Burn Bootloader** to burn the fuses.
-- Open the sketch and click **Upload**.
+- Choose **Chip:** ATtiny412 or 402, **Clock:** 2 MHz internal, leave the rest at the default settings.
+- Go to **Tools -> Programmer** and select **SerialUPDI - 230400 baud**, select the port.
+- Go to **Tools -> Burn Bootloader** to burn the fuses, then click **Upload**.
 
-### If using the makefile (Linux/Mac)
-- Make sure you have installed the latest [avr-gcc toolchain](http://maxembedded.com/2015/06/setting-up-avr-gcc-toolchain-on-linux-and-mac-os-x/).
-- Open a terminal.
-- Navigate to the folder with the makefile and the sketch.
-- Run `DEVICE=attiny412 PROGRMR=serialupdi PORT=/dev/ttyUSB0 make install` to compile, burn the fuses and upload the firmware (change DEVICE, PROGRMR and PORT accordingly).
+### PlatformIO
+Open the folder *software/pocketradio* with the *platformio.ini* in PlatformIO and click **Upload**.
 
 # Building Instructions
 Solder all components to the PCB. Place the 40mm speaker in the corresponding cutout on the board. Glue the speaker in place with hot glue. Make sure that the glue is airtight all around to achieve good sound quality. Solder the connection cables between speaker and board. Solder the wire antenna to the corresponding pad on the board. A 75cm (30" = λ / 4) long 28AWG flexible silicone insulated wire works very well.
@@ -77,10 +166,11 @@ The size of the battery also affects the size of the radio. In operation, the ra
 # Operating Instructions
 1. Make sure that the wire antenna is laid as straight as possible horizontally or vertically.
 2. Turn on the radio using the power switch.
-3. The radio should automatically tune to the last station scanned and volume used.
-4. Use the volume buttons to select the volume from 0 to 15.
-5. The next station is searched for with the "CH+" button.
-6. When the OLED shows "Bat: weak", you should soon recharge the battery via the USB-C port.
+3. The radio tunes to the last station and volume used (the first time to 102.6MHz).
+4. Press "CH+" briefly to search for the next station upwards. Hold "CH+" for more than 0.6 seconds to search downwards. During the search "Seek >>" or "<< Seek" is shown and the frequency runs.
+5. Use "VOL+" and "VOL-" to set the volume from 0 to 15, hold the button to change it continuously. At volume 0 the output is muted and the volume bar is empty.
+6. The station name is shown as soon as it has been received via RDS (this usually takes one to two seconds). Without RDS, "FM Radio" is shown.
+7. When the battery symbol in the upper right corner turns into an empty battery, you should soon recharge the battery via the USB-C port. If the battery is empty, the display goes off. Switch off the radio and recharge the battery.
 
 ![pic1.jpg](https://raw.githubusercontent.com/wagiminator/ATtiny412-PocketRadio/main/documentation/PocketRadio_pic1.jpg)
 
@@ -91,9 +181,14 @@ The size of the battery also affects the size of the radio. In operation, the ra
 4. [MCP73831 Datasheet](https://datasheet.lcsc.com/lcsc/1809191822_Microchip-Tech-MCP73831T-2ATI-OT_C14879.pdf)
 5. [ME6209 Datasheet](https://datasheet.lcsc.com/lcsc/1811081822_MICRONE-Nanjing-Micro-One-Elec-ME6209A33M3G_C83508.pdf)
 6. [SSD1306 Datasheet](https://cdn-shop.adafruit.com/datasheets/SSD1306.pdf)
-7. [ATtiny13A TinyPocketRadio](https://github.com/wagiminator/ATtiny13-TinyPocketRadio)
-8. [ATtiny85 TinyFMRadio](https://github.com/wagiminator/ATtiny85-TinyFMRadio)
-9. [128x64 OLED on Aliexpress](http://aliexpress.com/wholesale?SearchText=128+64+0.96+oled+new+4pin)
+7. [CH32V003 FM Radio Receiver](https://github.com/wagiminator/CH32V003-FM-Receiver) (user interface of this firmware)
+8. [MCU Templates](https://github.com/wagiminator/MCU-Templates) (system, GPIO, I2C, OLED and RDA5807 libraries)
+9. [Maarten Janssen: Arduino Radio with RDS](https://hackaday.io/project/9009-arduino-radio-with-rds)
+10. [David Johnson-Davies: Smooth Big Text](http://www.technoblogy.com/show?3AJ7)
+11. [tinyupdi](https://pypi.org/project/tinyupdi/) and [AVR Serial UPDI Programmer Web App](https://wagiminator.github.io/apps/serialupdi/)
+12. [ATtiny13A TinyPocketRadio](https://github.com/wagiminator/ATtiny13-TinyPocketRadio)
+13. [ATtiny85 TinyFMRadio](https://github.com/wagiminator/ATtiny85-TinyFMRadio)
+14. [128x64 OLED on Aliexpress](http://aliexpress.com/wholesale?SearchText=128+64+0.96+oled+new+4pin)
 
 ![pic3.jpg](https://raw.githubusercontent.com/wagiminator/ATtiny412-PocketRadio/main/documentation/PocketRadio_pic3.jpg)
 
